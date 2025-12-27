@@ -1,59 +1,101 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+## Go Payment WhatsApp Backend
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Backend service untuk menerima webhook WhatsApp, registrasi user, pengumpulan QRIS, pembayaran dengan QRIS dinamis, dan pengiriman pesan/gambar via gateway WhatsApp.
 
-## About Laravel
+### Fitur Utama
+- Webhook WhatsApp (Spatie Webhook Client) dengan signature validation (`X-Hub-Signature-256`).
+- Registrasi user via pesan "daftar" + notifikasi QRIS request.
+- Pengumpulan QRIS (foto/dokumen/text) dengan decode QR dan validasi format.
+- Conversation state: `awaiting_qris`, `main_menu`, `awaiting_amount`, `payment_process` (disimpan di `conversation_histories`).
+- Menu interaktif (Payment, Info, Bantuan).
+- Payment: generate QRIS dinamis (amount embedded) + kirim gambar QR + fallback teks.
+- QR decoding aman (resize, memory guard) dan mendukung `media_path` dari gateway.
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+### Arsitektur Singkat
+- Framework: Laravel 12, PHP 8.2.
+- Controller: `app/Http/Controllers/V1/WebhookController` hanya untuk orkestrasi + delegasi ke services.
+- Services: 
+	- `WhatsappService` (API send message/image, decode QR dari URL/file, util JID),
+	- `QrisService` (extract/validate QRIS submission),
+	- `QrisDynamicService` (convert QRIS statis → dinamis + CRC16),
+	- `PaymentService` (flow pembayaran + kirim QR image),
+	- `ConversationRouter` (route by state),
+	- `RegistrationService`, `UserInfoService`.
+- Model: `User`, `ConversationHistory` (state, context JSON, expiry).
+- QR: `khanamiryan/qrcode-detector-decoder` untuk decode, `simplesoftwareio/simple-qrcode` untuk render PNG.
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+### Alur Percakapan
+1) User baru → kirim "daftar" → akun dibuat + state `awaiting_qris` + pesan permintaan QRIS.
+2) Kirim QRIS (foto/dokumen/text valid) → QR decode → `qris_code` tersimpan → state `main_menu` + konfirmasi.
+3) Menu: 1 Payment, 2 Info, 3 Bantuan.
+4) Payment: masukkan nominal → sistem buat QRIS dinamis (tag 54) → kirim gambar QR + caption; fallback teks jika gagal kirim gambar.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+### Setup
+1. Requirements: PHP 8.2+, Composer, MySQL (default 127.0.0.1:3308) atau sesuaikan `.env`.
+2. Install deps: `composer install`.
+3. Salin env: `cp .env.example .env` lalu isi kunci.
+4. Generate key: `php artisan key:generate`.
+5. Migrasi: `php artisan migrate`.
+6. Jalankan: `php artisan serve` (atau via Sail).
 
-## Learning Laravel
+#### Env yang penting
+- `APP_URL`, `APP_KEY`.
+- DB: `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`.
+- Webhook: `WEBHOOK_CLIENT_SECRET` (Spatie validator), `WHATSAPP_WEBHOOK_SECRET` (custom HMAC untuk gateway).
+- WhatsApp API: `WHATSAPP_API_BASE`, `WHATSAPP_DEVICE_ID`, `WHATSAPP_API_USER`, `WHATSAPP_API_PASS`.
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework. You can also check out [Laravel Learn](https://laravel.com/learn), where you will be guided through building a modern Laravel application.
+### Webhook
+- Endpoint: `POST /api/v1/webhooks/whatsapp`
+- Header: `X-Hub-Signature-256: sha256=<hmac>` (key dari `WHATSAPP_WEBHOOK_SECRET`).
+- Contoh payload (image dengan media_path):
+```json
+{
+	"event": "message",
+	"payload": {
+		"id": "MSG001",
+		"from": "628123456789@s.whatsapp.net",
+		"body": "",
+		"image": {
+			"media_path": "statics/media/abcd.jpg",
+			"mime_type": "image/jpeg"
+		}
+	}
+}
+```
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+### WhatsApp API (Gateway) yang digunakan
+- Kirim teks: `POST {WHATSAPP_API_BASE}/send/message` (JSON: `phone`, `message`, optional `reply_message_id`).
+- Kirim gambar: `POST {WHATSAPP_API_BASE}/send/image` (multipart):
+	- form fields: `phone`, `caption` (opsional), `view_once` (bool), `compress` (bool), `duration` (int), `is_forwarded` (bool), optional `reply_message_id`.
+	- file part: `image` (binary). Contoh cURL:
+```sh
+curl -u "$WHATSAPP_API_USER:$WHATSAPP_API_PASS" \
+	-H "X-Device-ID: $WHATSAPP_DEVICE_ID" \
+	-F "phone=628123456789@s.whatsapp.net" \
+	-F "caption=QRIS Pembayaran" \
+	-F "image=@/tmp/qris.png" \
+	-F "view_once=false" \
+	-F "compress=true" \
+	"$WHATSAPP_API_BASE/send/image"
+```
 
-## Laravel Sponsors
+### QRIS
+- Validasi teks QRIS: panjang > 50, prefix `0002`, alfanumerik.
+- Decode gambar/dokumen: dukung URL absolut, path lokal, atau `media_path` (digabung dengan `WHATSAPP_API_BASE`). Gambar di-resize maks 1500x1500 untuk hemat memori, memory limit sementara 256M saat decode.
+- Dynamic QRIS: convert `010211` → `010212`, inject tag 54 (amount), optional fee tag 55, hitung CRC16-CCITT.
+- Payment mengirim QR PNG + caption; fallback ke teks jika kirim gambar gagal.
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
+### Testing
+- Jalankan: `php artisan test`
+- Fokus utama: alur webhook, registrasi, QRIS submission, state machine, payment amount handling.
 
-### Premium Partners
+### Folder Penting
+- `app/Http/Controllers/V1/WebhookController.php` — entry webhook + delegasi.
+- `app/Services/*` — business logic terpisah per domain (WhatsApp, QRIS, Payment, Routing, Registrasi, Info).
+- `app/Models/ConversationHistory.php` — state + expiry + context.
+- `database/migrations/*conversation_histories*` — schema state.
 
-- **[Vehikl](https://vehikl.com)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Redberry](https://redberry.international/laravel-development)**
-- **[Active Logic](https://activelogic.com)**
-
-## Contributing
-
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
-
-## Code of Conduct
-
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
-
-## Security Vulnerabilities
-
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
-
-## License
-
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+### Catatan Operasional
+- Pastikan gateway WhatsApp menyediakan `media_path` atau `url` agar decode QR jalan.
+- Conversation state punya expiry (QRIS: 60 menit, amount: 10 menit). Expired state di-reset ke `idle`.
+- Jika QR decode gagal, user akan diminta kirim ulang QRIS.
